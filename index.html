@@ -4,6 +4,12 @@
 		<meta charset="utf-8">
 		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
 		<title>One More Pull: Whale Simulator</title>
+		<!--
+		The browser build's start page: Godot 4.8's own page (godot.html in the web export template) with
+		plain words and a Try Again button when the game can't be loaded, and a calm line when it takes long.
+		After an engine upgrade compare it with the new template's page (docs/COMMANDS.md).
+		tools/itch/make_package.py adds its notice at the end of the body: the closing body tag may stand here once.
+		-->
 		<style>
 html, body, #canvas {
 	margin: 0;
@@ -12,8 +18,8 @@ html, body, #canvas {
 }
 
 body {
-	color: white;
-	background-color: black;
+	color: #eef2ff;
+	background-color: #0b1020;
 	overflow: hidden;
 	touch-action: none;
 }
@@ -26,7 +32,7 @@ body {
 	outline: none;
 }
 
-#status, #status-splash, #status-progress {
+#status, #status-splash, #status-progress, #status-slow {
 	position: absolute;
 	left: 0;
 	right: 0;
@@ -37,11 +43,15 @@ body {
 	bottom: 0;
 }
 
+#status, noscript {
+	font: 17px/1.45 -apple-system, system-ui, 'Segoe UI', 'Noto Sans', Arial, sans-serif;
+	text-align: center;
+}
+
 #status {
-	background-color: #242424;
+	background-color: #0b1020;
 	display: flex;
 	flex-direction: column;
-	justify-content: center;
 	align-items: center;
 	visibility: hidden;
 }
@@ -66,7 +76,7 @@ body {
 	image-rendering: pixelated;
 }
 
-#status-progress, #status-notice {
+#status-progress, #status-slow, #status-notice {
 	display: none;
 }
 
@@ -74,20 +84,65 @@ body {
 	bottom: 10%;
 	width: 50%;
 	margin: 0 auto;
+	accent-color: #ffd35c;
+}
+
+#status-slow {
+	top: 91%;
+	margin: 0;
+	padding: 0 16px;
+	color: #aab6dc;
+	font-size: 15px;
 }
 
 #status-notice {
-	background-color: #5b3943;
-	border-radius: 0.5rem;
-	border: 1px solid #9b3943;
-	color: #e0e0e0;
-	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
-	line-height: 1.3;
-	margin: 0 2rem;
-	overflow: hidden;
-	padding: 1rem;
-	text-align: center;
+	box-sizing: border-box;
+	width: 100%;
+	max-width: 480px;
+	max-height: 100%;
+	margin: auto;
+	padding: 24px;
+	overflow-y: auto;
+	touch-action: pan-y;
 	z-index: 1;
+}
+
+#status-notice h1 {
+	font-size: 22px;
+	line-height: 1.3;
+	margin: 0 0 12px;
+}
+
+#status-notice p {
+	margin: 0 0 20px;
+}
+
+#status-again {
+	display: block;
+	width: 100%;
+	padding: 16px;
+	border: 0;
+	border-radius: 12px;
+	background: #ffd35c;
+	color: #20180a;
+	font: inherit;
+	font-weight: 700;
+	cursor: pointer;
+}
+
+#status-notice #status-details {
+	margin: 20px 0 0;
+	color: #aab6dc;
+	font-size: 13px;
+	white-space: pre-line;
+	overflow-wrap: anywhere;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+noscript {
+	display: block;
+	padding: 24px;
 }
 		</style>
 		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
@@ -114,123 +169,203 @@ html, body, #canvas { touch-action: none; -webkit-user-select: none; user-select
 	</head>
 	<body>
 		<canvas id="canvas">
-			Your browser does not support the canvas tag.
+			This browser can't run the game. Update your browser or try another one.
 		</canvas>
 
 		<noscript>
-			Your browser does not support JavaScript.
+			The game needs JavaScript, and it is turned off here. Turn it on in your browser's settings, then load this page again.
 		</noscript>
 
 		<div id="status">
 			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
 			<progress id="status-progress"></progress>
-			<div id="status-notice"></div>
+			<p id="status-slow">Still loading. The first start can take a while.</p>
+			<div id="status-notice" role="alert"></div>
 		</div>
 
+		<script>
+const START_PAGE = (function () {
+	const SLOW_AFTER_MS = 20000;
+	const REFRESH_LIMIT_MS = 5000;
+	const WASM_REFRESH_LIMIT_MS = 60000;
+	const ENGINE_URL = 'index.js';
+	const ENGINE_FILE = ENGINE_URL.split('/').pop();
+	const TEXTS = {
+		download: ['The game couldn\'t be downloaded', 'Check your internet connection, then try again.'],
+		browser: ['This browser can\'t run the game', 'Something the game needs is missing or turned off here. Update your browser or try another one.'],
+		// The engine file came, but isn't valid here: the browser is too old for it, only part of it arrived, or a Wi-Fi sign-in page came instead.
+		unreadable: ['The game couldn\'t start', 'Try again. If it keeps happening, check your internet connection. This browser may also be too old for the game: update it or try another one. Progress in this browser doesn\'t move to another one by itself.'],
+		other: ['The game couldn\'t start', 'Try again. If it keeps happening, close other tabs, update your browser or try another one. Progress in this browser doesn\'t move to another one by itself.'],
+	};
+	// What Chrome, Edge, Firefox and Safari call a download that failed or broke off, and Godot's own words for it.
+	const DOWNLOAD = /failed loading file|failed to fetch|fetch resource|network ?error|network connection|load failed|input stream/i;
+	const ENGINE_TROUBLE = /wasm|webassembly|out of memory|aborted\(/i;
+
+	const status = document.getElementById('status');
+	const splash = document.getElementById('status-splash');
+	const progress = document.getElementById('status-progress');
+	const slow = document.getElementById('status-slow');
+	const notice = document.getElementById('status-notice');
+	let shown = '';
+
+	function add(tag, text) {
+		const node = document.createElement(tag);
+		node.textContent = text;
+		notice.appendChild(node);
+		return node;
+	}
+
+	function textOf(err) {
+		if (err && err.message) {
+			return `${err.name || 'Error'}: ${err.message}`;
+		}
+		return err ? String(err) : 'An unknown error occurred.';
+	}
+
+	// Loads the page again. The browser may have kept a broken engine file, so that is asked for anew first; whether or
+	// not it comes in time, the page loads again. The .wasm file is large: only when the browser couldn't read it, and
+	// with more time.
+	function tryAgain(technical) {
+		let reloading = false;
+		const reload = () => {
+			if (!reloading) {
+				reloading = true;
+				window.location.reload();
+			}
+		};
+		// Settles when the file has come, or when its time is up.
+		const refresh = (file, limit) => Promise.race([
+			fetch(file, { cache: 'reload' }).then((answer) => answer.arrayBuffer()),
+			new Promise((resolve) => window.setTimeout(resolve, limit)),
+		]);
+		try {
+			const files = [refresh(ENGINE_URL, REFRESH_LIMIT_MS)];
+			if (/CompileError/.test(technical)) {
+				files.push(refresh(ENGINE_URL.replace(/\.js$/, '.wasm'), WASM_REFRESH_LIMIT_MS));
+			}
+			Promise.all(files).then(reload, reload);
+		} catch (err) {
+			reload();
+		}
+	}
+
+	// The first failure stays, unless a later one says that it was the connection.
+	function fail(kind, technical) {
+		if (!document.body.contains(status) || (shown !== '' && !(shown === 'other' && kind === 'download'))) {
+			return;
+		}
+		shown = kind;
+		notice.textContent = '';
+		add('h1', TEXTS[kind][0]);
+		add('p', TEXTS[kind][1]);
+		const again = add('button', 'Try again');
+		again.id = 'status-again';
+		again.type = 'button';
+		again.addEventListener('click', () => {
+			again.disabled = true;
+			again.textContent = 'Trying again...';
+			tryAgain(technical);
+		});
+		add('p', technical).id = 'status-details';
+		splash.style.display = 'none';
+		progress.style.display = 'none';
+		slow.style.display = 'none';
+		notice.style.display = 'block';
+		status.style.visibility = 'visible';
+	}
+
+	function failWith(err) {
+		const text = textOf(err);
+		fail(DOWNLOAD.test(text) ? 'download' : 'other', text);
+	}
+
+	// The engine doesn't report every failed start: then it only shows up as an error of the page. Other errors, for
+	// example those of a browser extension, are not ours to show.
+	function isOurs(err, file) {
+		const text = textOf(err);
+		if (DOWNLOAD.test(text) || ENGINE_TROUBLE.test(text)) {
+			return true;
+		}
+		// A sound or storage refusal (a DOMException) doesn't stop the game.
+		return err instanceof Error && !(err instanceof DOMException) && `${file || ''} ${err.stack || ''}`.includes(ENGINE_FILE);
+	}
+
+	// The browser could not read the engine file at all, so nothing in it has run.
+	function isUnreadableEngine(event) {
+		return typeof Engine === 'undefined' && (event.filename || '').includes(ENGINE_FILE)
+			&& (event.error instanceof SyntaxError || /SyntaxError/.test(event.message));
+	}
+
+	window.addEventListener('unhandledrejection', (event) => {
+		if (isOurs(event.reason)) {
+			failWith(event.reason);
+		}
+	});
+	window.addEventListener('error', (event) => {
+		if (event instanceof ErrorEvent && isUnreadableEngine(event)) {
+			fail('unreadable', textOf(event.error || event.message));
+		} else if (event instanceof ErrorEvent && isOurs(event.error || event.message, event.filename)) {
+			failWith(event.error || event.message);
+		}
+	}, true);
+
+	return {
+		fail: fail,
+		failWith: failWith,
+		loading: function () {
+			if (shown !== '') {
+				return;
+			}
+			status.style.visibility = 'visible';
+			progress.style.display = 'block';
+			// Only words: a slow start is no error, so nothing is stopped or loaded again.
+			window.setTimeout(() => {
+				if (shown === '') {
+					slow.style.display = 'block';
+				}
+			}, SLOW_AFTER_MS);
+		},
+		onProgress: function (current, total) {
+			if (current > 0 && total > 0) {
+				progress.value = current;
+				progress.max = total;
+			} else {
+				progress.removeAttribute('value');
+				progress.removeAttribute('max');
+			}
+		},
+		// Also after a failure was shown: it must never lie over a running game.
+		started: function () {
+			status.remove();
+		},
+	};
+}());
+		</script>
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":1634136,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":1655660,"index.wasm":32012415},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
-const engine = new Engine(GODOT_CONFIG);
 
 (function () {
-	const statusOverlay = document.getElementById('status');
-	const statusProgress = document.getElementById('status-progress');
-	const statusNotice = document.getElementById('status-notice');
-
-	let initializing = true;
-	let statusMode = '';
-
-	function setStatusMode(mode) {
-		if (statusMode === mode || !initializing) {
-			return;
-		}
-		if (mode === 'hidden') {
-			statusOverlay.remove();
-			initializing = false;
-			return;
-		}
-		statusOverlay.style.visibility = 'visible';
-		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
-		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
-		statusMode = mode;
+	if (typeof Engine === 'undefined') {
+		START_PAGE.fail('download', 'Failed loading file \'index.js\'');
+		return;
 	}
-
-	function setStatusNotice(text) {
-		while (statusNotice.lastChild) {
-			statusNotice.removeChild(statusNotice.lastChild);
-		}
-		const lines = text.split('\n');
-		lines.forEach((line) => {
-			statusNotice.appendChild(document.createTextNode(line));
-			statusNotice.appendChild(document.createElement('br'));
-		});
-	}
-
-	function displayFailureNotice(err) {
-		console.error(err);
-		if (err instanceof Error) {
-			setStatusNotice(err.message);
-		} else if (typeof err === 'string') {
-			setStatusNotice(err);
-		} else {
-			setStatusNotice('An unknown error occurred.');
-		}
-		setStatusMode('notice');
-		initializing = false;
-	}
-
 	const missing = Engine.getMissingFeatures({
 		threads: GODOT_THREADS_ENABLED,
 	});
-
 	if (missing.length !== 0) {
-		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
-			let serviceWorkerRegistrationPromise;
-			try {
-				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
-			} catch (err) {
-				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
-			}
-			// There's a chance that installing the service worker would fix the issue
-			Promise.race([
-				serviceWorkerRegistrationPromise.then((registration) => {
-					if (registration != null) {
-						return Promise.reject(new Error('Service worker already exists.'));
-					}
-					return registration;
-				}).then(() => engine.installServiceWorker()),
-				// For some reason, `getRegistration()` can stall
-				new Promise((resolve) => {
-					setTimeout(() => resolve(), 2000);
-				}),
-			]).then(() => {
-				// Reload if there was no error.
-				window.location.reload();
-			}).catch((err) => {
-				console.error('Error while registering service worker:', err);
-			});
-		} else {
-			// Display the message as usual
-			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
-			displayFailureNotice(missingMsg + missing.join('\n'));
-		}
-	} else {
-		setStatusMode('progress');
-		engine.startGame({
-			'onProgress': function (current, total) {
-				if (current > 0 && total > 0) {
-					statusProgress.value = current;
-					statusProgress.max = total;
-				} else {
-					statusProgress.removeAttribute('value');
-					statusProgress.removeAttribute('max');
-				}
-			},
-		}).then(() => {
-			setStatusMode('hidden');
-		}, displayFailureNotice);
+		START_PAGE.fail('browser', `Missing: ${missing.join('\n')}`);
+		return;
 	}
+	const engine = new Engine(GODOT_CONFIG);
+	START_PAGE.loading();
+	engine.startGame({
+		'onProgress': START_PAGE.onProgress,
+	}).then(START_PAGE.started, (err) => {
+		console.error(err);
+		START_PAGE.failWith(err);
+	});
 }());
 		</script>
 	</body>
